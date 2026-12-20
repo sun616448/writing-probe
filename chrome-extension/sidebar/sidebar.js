@@ -90,12 +90,21 @@ function setupSidebar() {
       const unactioned = probesList.querySelectorAll('.tp-probe-card:not(.tp-card-kept):not(.tp-card-engaged)');
       unactioned.forEach(el => el.remove());
     }
-    probes.forEach(probe => probesList.appendChild(createProbeCard(probe)));
+    probes.forEach(probe => {
+      // A newer question about the same paragraph replaces the old card, unless you're answering it
+      if (probe.paraKey) {
+        probesList.querySelectorAll('.tp-probe-card:not(.tp-card-kept):not(.tp-card-engaged)').forEach(el => {
+          if (el.dataset.paraKey === probe.paraKey) el.remove();
+        });
+      }
+      probesList.appendChild(createProbeCard(probe));
+    });
   }
 
-  function createProbeCard({ passage, question }) {
+  function createProbeCard({ passage, question, paraKey }) {
     const card = document.createElement('div');
     card.className = 'tp-probe-card';
+    if (paraKey) card.dataset.paraKey = paraKey;
 
     // Dismiss card button
     const dismissCardBtn = document.createElement('button');

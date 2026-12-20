@@ -19,6 +19,9 @@ const MIN_TOTAL_WORDS = 50;
 const MIN_DELTA_WORDS = 25;
 const MAX_PARA_PROBES = 6;
 const MAX_PROBED_KEYS = 200;
+// A paragraph that was already probed becomes eligible again once it grows by this many words
+// (e.g. you were mid-sentence when it was first scanned and have since finished the thought).
+const REPROBE_GROWTH_WORDS = 15;
 
 // --- Per-tab state ---
 // Kept in chrome.storage.session, not memory: MV3 service workers are killed after ~30s idle,
@@ -31,12 +34,14 @@ async function getTabState(tabId) {
   const { [key]: s } = await chrome.storage.session.get(key);
   return {
     lastWordCount: s?.lastWordCount || 0,
-    probedParas: new Set(s?.probedParas || []),
+    // paraKey → word count of the paragraph when it was last probed.
+    // (Older saved state was a plain array of keys; treat those as 0 words.)
+    probedParas: new Map((s?.probedParas || []).map(e => Array.isArray(e) ? e : [e, 0])),
   };
 }
 
 async function saveTabState(tabId, state) {
-  const probedParas = [...state.probedParas].slice(-MAX_PROBED_KEYS);
+  const probedParas = [...state.probedParas.entries()].slice(-MAX_PROBED_KEYS);
   await chrome.storage.session.set({
     [stateKey(tabId)]: { lastWordCount: state.lastWordCount, probedParas },
   });
@@ -158,7 +163,11 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
 
     // Fetch a larger pool so we have unprobed candidates after filtering
     const allParas = extractLastParagraphs(text, MAX_PARA_PROBES * 3);
-    let newParas = allParas.filter(p => !state.probedParas.has(paraKey(p)));
+    const isEligible = (p) => {
+      const seenAt = state.probedParas.get(paraKey(p));
+      return seenAt === undefined || countWords(p) - seenAt >= REPROBE_GROWTH_WORDS;
+    };
+    let newParas = allParas.filter(isEligible);
 
     // All paragraphs exhausted — reset cycle so refresh keeps rotating through new questions
     if (newParas.length === 0 && allParas.length > 0 && skipDelta) {
@@ -174,7 +183,10 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
       return;
     }
 
-    for (const p of paragraphs) state.probedParas.add(paraKey(p));
+    for (const p of paragraphs) {
+      state.probedParas.delete(paraKey(p)); // re-insert so it moves to the "newest" end
+      state.probedParas.set(paraKey(p), countWords(p));
+    }
     await saveTabState(tabId, state);
 
     push(tabId, { type: 'PROBE_STARTED' });
@@ -191,9 +203,19 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
 function extractLastParagraphs(text, maxN) {
   return text
     .split(/\n+/)
-    .map(p => p.trim())
+    .map(p => completeSentencesOnly(p.trim()))
     .filter(p => countWords(p) >= 10)
     .slice(-maxN);
+}
+
+// Drop a trailing half-written sentence ("…how different it was from my") so the model
+// never probes a thought the writer hasn't finished typing yet.
+const SENTENCE_END = /[.!?…]["'”’)\]]*$/;
+function completeSentencesOnly(p) {
+  if (!p || SENTENCE_END.test(p)) return p;
+  let cut = -1;
+  for (const m of p.matchAll(/[.!?…]["'”’)\]]*(?=\s)/g)) cut = m.index + m[0].length;
+  return cut === -1 ? '' : p.slice(0, cut).trim();
 }
 
 // Runs in the page's main world. Google Docs body text is DOM-accessible only when
@@ -252,7 +274,7 @@ async function callClaudeForMultiProbe(paragraphs) {
     .join('\n\n');
 
   const userPrompt =
-    `Here are ${paragraphs.length} paragraph(s) from the writer's draft. Generate one probe question per paragraph.\n\n${paragraphsText}\n\nRespond ONLY as a JSON array:\n[\n  { "passage": "key phrase or sentence to highlight, copied exactly (max 2 sentences)", "question": "your probe question" },\n  ...\n]`;
+    `Here are ${paragraphs.length} paragraph(s) from the writer's draft. Generate one probe question per paragraph.\n\n${paragraphsText}\n\nRespond ONLY as a JSON array:\n[\n  { "index": 1, "passage": "key phrase or sentence to highlight, copied exactly (max 2 sentences)", "question": "your probe question" },\n  ...\n]`;
 
   const result = await callClaude(PROBE_MODEL, PROBE_SYSTEM, userPrompt);
 
@@ -268,7 +290,13 @@ async function callClaudeForMultiProbe(paragraphs) {
     throw new Error('Got an unreadable answer from the model. Click refresh to try again.');
   }
 
-  return parsed.filter(p => p && typeof p.passage === 'string' && typeof p.question === 'string');
+  return parsed
+    .filter(p => p && typeof p.passage === 'string' && typeof p.question === 'string')
+    .map((p, i) => {
+      // Tag each probe with its paragraph so the sidebar can swap out an outdated card
+      const para = paragraphs[(Number(p.index) || i + 1) - 1];
+      return { passage: p.passage, question: p.question, paraKey: para ? paraKey(para) : null };
+    });
 }
 
 // --- Edit suggestion generation (Claude Sonnet) ---
