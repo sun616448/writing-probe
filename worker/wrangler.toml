@@ -1,3 +1,19 @@
 name = "writing-probe"
 main = "index.js"
 compatibility_date = "2024-01-01"
+
+# Rate limits (Cloudflare Workers Rate Limiting API). `period` must be 10 or 60 seconds.
+# namespace_id is any integer you pick, unique within your Cloudflare account.
+[[ratelimits]]
+name = "INSTALL_LIMITER"
+namespace_id = "1001"
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+[[ratelimits]]
+name = "IP_LIMITER"
+namespace_id = "1002"
+  [ratelimits.simple]
+  limit = 20
+  period = 60

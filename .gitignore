@@ -1,1 +1,3 @@
 chrome-extension/config.js
+*.zip
+.DS_Store

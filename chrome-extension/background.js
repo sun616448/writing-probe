@@ -3,30 +3,78 @@
 // because Google Docs renders text on canvas; document.execCommand('selectAll') only
 // works correctly when called from the main world (not the content script isolated world).
 
-importScripts('config.js'); // defines API_KEY and MONTHLY_CALL_LIMIT
+// config.js is gitignored (copy config.example.js). If it's missing, importScripts throws and
+// the whole service worker would fail to register — catch it and report a clear error instead.
+let CONFIG_OK = true;
+try {
+  importScripts('config.js'); // defines WORKER_URL, PROBE_SECRET, MONTHLY_CALL_LIMIT
+} catch (err) {
+  CONFIG_OK = false;
+  console.error('[TP bg] config.js missing — copy config.example.js to config.js and fill it in.', err);
+}
 
 const PROBE_MODEL = 'claude-haiku-4-5-20251001';
 const EDIT_MODEL = 'claude-sonnet-4-6';
-const MIN_TOTAL_WORDS = 20;
-const MIN_DELTA_WORDS = 5;
+const MIN_TOTAL_WORDS = 50;
+const MIN_DELTA_WORDS = 25;
 const MAX_PARA_PROBES = 6;
+const MAX_PROBED_KEYS = 200;
 
-// Per-tab state: word-count delta tracking + set of already-probed paragraph fingerprints
-const tabState = new Map();
+// --- Per-tab state ---
+// Kept in chrome.storage.session, not memory: MV3 service workers are killed after ~30s idle,
+// which used to wipe word counts and the probed-paragraph list (→ repeat questions, extra calls).
+
+const stateKey = (tabId) => `tab:${tabId}`;
+
+async function getTabState(tabId) {
+  const key = stateKey(tabId);
+  const { [key]: s } = await chrome.storage.session.get(key);
+  return {
+    lastWordCount: s?.lastWordCount || 0,
+    probedParas: new Set(s?.probedParas || []),
+  };
+}
+
+async function saveTabState(tabId, state) {
+  const probedParas = [...state.probedParas].slice(-MAX_PROBED_KEYS);
+  await chrome.storage.session.set({
+    [stateKey(tabId)]: { lastWordCount: state.lastWordCount, probedParas },
+  });
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(stateKey(tabId));
+  inFlight.delete(tabId);
+});
 
 // First 80 chars of a paragraph — stable enough to detect "same paragraph" across triggers
 function paraKey(p) {
   return p.slice(0, 80);
 }
 
+// Stable random ID per install, used by the Worker for per-install rate limiting.
+async function getInstallId() {
+  const { installId } = await chrome.storage.local.get('installId');
+  if (installId) return installId;
+  const id = crypto.randomUUID();
+  await chrome.storage.local.set({ installId: id });
+  return id;
+}
+
 chrome.runtime.onInstalled.addListener(async (details) => {
-  if (details.reason === 'install') {
-    const { onboardingDone } = await chrome.storage.local.get('onboardingDone');
-    if (!onboardingDone) {
-      chrome.tabs.create({ url: chrome.runtime.getURL('onboarding/onboarding.html') });
-    }
-  }
+  if (details.reason === 'install') await maybeOpenOnboarding();
 });
+
+// Open the onboarding tab at most once per browser session, and never after the user finished it.
+// (Previously every typing pause opened another tab while screen reader support was off.)
+async function maybeOpenOnboarding() {
+  const { onboardingDone } = await chrome.storage.local.get('onboardingDone');
+  if (onboardingDone) return;
+  const { onboardingShown } = await chrome.storage.session.get('onboardingShown');
+  if (onboardingShown) return;
+  await chrome.storage.session.set({ onboardingShown: true });
+  chrome.tabs.create({ url: chrome.runtime.getURL('onboarding/onboarding.html') });
+}
 
 // --- Usage limit helpers ---
 
@@ -45,73 +93,62 @@ async function recordCall() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  console.log('[TP bg] message:', message.type, 'tab:', sender.tab?.id);
+  const tabId = sender.tab?.id;
 
   if (message.type === 'PROBE_TRIGGER') {
-    const tabId = sender.tab?.id;
     if (tabId) triggerMultiProbe(tabId, false);
     return false;
   }
 
   if (message.type === 'PROBE_TRIGGER_PARA') {
-    const tabId = sender.tab?.id;
     if (tabId) setTimeout(() => triggerMultiProbe(tabId, true), 300);
     return false;
   }
 
   if (message.type === 'PROBE_REFRESH') {
-    const tabId = sender.tab?.id;
-    // Don't clear probedParas — triggerMultiProbe will skip already-seen paragraphs
-    // and auto-reset the cycle only when all paragraphs are exhausted
+    // triggerMultiProbe skips already-seen paragraphs and resets the cycle once all are exhausted
     if (tabId) triggerMultiProbe(tabId, true, true);
     return false;
   }
 
   if (message.type === 'RESPONSE_SUBMITTED') {
-    // Reset word-count baseline but keep probedParas — don't re-surface questions the user already saw
-    const tabId = sender.tab?.id;
-    if (tabId) {
-      const prev = tabState.get(tabId);
-      tabState.set(tabId, { lastWordCount: 0, probedParas: prev?.probedParas || new Set() });
-    }
+    // Don't touch the word-count baseline here: resetting it to 0 used to force a
+    // full (paid) re-scan on the next doc change even when nothing new was written.
     handleEditSuggestion(message.passage, message.question, message.userResponse, sendResponse);
     return true;
-  }
-
-  if (message.type === 'OPEN_OPTIONS') {
-    chrome.runtime.openOptionsPage();
-    sendResponse({ ok: true });
-    return false;
   }
 });
 
 // --- Multi-probe trigger ---
 
+// One scan per tab at a time — overlapping triggers (load + debounce + paragraph) are dropped.
+const inFlight = new Set();
+
 async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
+  if (inFlight.has(tabId)) return;
+  inFlight.add(tabId);
   try {
+    if (!CONFIG_OK) {
+      push(tabId, { type: 'PROBE_ERROR', error: 'not_configured' });
+      return;
+    }
+
     const raw = await extractDocText(tabId);
 
     // Google Docs body is canvas-rendered; text is only DOM-accessible with screen reader support on.
-    // Detect this by checking whether the raw selection contains the screen reader prompt.
     if (raw.includes('Turn on screen reader support')) {
       push(tabId, { type: 'PROBE_ERROR', error: 'need_screen_reader' });
-      const { onboardingDone } = await chrome.storage.local.get('onboardingDone');
-      if (!onboardingDone) {
-        chrome.tabs.create({ url: chrome.runtime.getURL('onboarding/onboarding.html') });
-      }
+      await maybeOpenOnboarding();
       return;
     }
 
     const text = cleanDocText(raw);
     const totalWords = countWords(text);
 
-    const state = tabState.get(tabId) || { lastWordCount: 0, probedParas: new Set() };
+    const state = await getTabState(tabId);
     if (totalWords < MIN_TOTAL_WORDS) return;
-    if (!skipDelta && totalWords - state.lastWordCount < MIN_DELTA_WORDS) return;
-
-    state.lastWordCount = totalWords;
-    tabState.set(tabId, state);
-    push(tabId, { type: 'PROBE_STARTED' });
+    // Absolute change, so heavy deleting/rewriting also counts as "new" material
+    if (!skipDelta && Math.abs(totalWords - state.lastWordCount) < MIN_DELTA_WORDS) return;
 
     const remaining = await getRemainingCalls();
     if (remaining <= 0) {
@@ -124,31 +161,30 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
     let newParas = allParas.filter(p => !state.probedParas.has(paraKey(p)));
 
     // All paragraphs exhausted — reset cycle so refresh keeps rotating through new questions
-    if (newParas.length === 0 && allParas.length > 0) {
+    if (newParas.length === 0 && allParas.length > 0 && skipDelta) {
       state.probedParas.clear();
       newParas = allParas;
     }
 
     const paragraphs = newParas.slice(-MAX_PARA_PROBES);
-
-    console.log('[TP bg] paragraphs to probe:', paragraphs.length,
-      '(', allParas.length - paragraphs.length, 'already probed, skipped)');
+    state.lastWordCount = totalWords;
 
     if (paragraphs.length === 0) {
-      console.log('[TP bg] skipped: no qualifying paragraphs found');
+      await saveTabState(tabId, state);
       return;
     }
 
-    // Mark in-flight immediately — prevents a second concurrent trigger from re-sending the same paragraphs
     for (const p of paragraphs) state.probedParas.add(paraKey(p));
+    await saveTabState(tabId, state);
 
+    push(tabId, { type: 'PROBE_STARTED' });
     const probes = await callClaudeForMultiProbe(paragraphs);
-
-    console.log('[TP bg] probes ready:', probes.length);
     push(tabId, { type: 'PROBES_READY', probes, replace });
   } catch (err) {
     console.error('[TP bg] error:', err);
     push(tabId, { type: 'PROBE_ERROR', error: err.message });
+  } finally {
+    inFlight.delete(tabId);
   }
 }
 
@@ -169,10 +205,19 @@ async function extractDocText(tabId) {
     world: 'MAIN',
     func: () => {
       if (!document.querySelector('.kix-appview-editor')) return '';
-      document.execCommand('selectAll');
-      const text = window.getSelection().toString();
-      window.getSelection().removeAllRanges();
-      return text;
+      // Hide our sidebar during the (synchronous, no-repaint) selection so its questions
+      // never get read back in as document text.
+      const sidebar = document.getElementById('tp-sidebar-container');
+      const prevDisplay = sidebar ? sidebar.style.display : '';
+      if (sidebar) sidebar.style.display = 'none';
+      try {
+        document.execCommand('selectAll');
+        const text = window.getSelection().toString();
+        window.getSelection().removeAllRanges();
+        return text;
+      } finally {
+        if (sidebar) sidebar.style.display = prevDisplay;
+      }
     },
   });
   return results?.[0]?.result || '';
@@ -182,7 +227,8 @@ function cleanDocText(raw) {
   return raw
     .replace(/Turn on screen reader support[\s\S]*?⌘slash\n?/g, '')
     .replace(/Banner hidden\s*/g, '')
-    .replace(/THINKING PROBE[\s\S]*$/, '')
+    // Belt-and-braces in case the sidebar still gets captured (title is uppercased via CSS)
+    .replace(/(THINKING|WRITING|Thinking|Writing) PROBE[\s\S]*$/i, '')
     .trim();
 }
 
@@ -198,7 +244,7 @@ function push(tabId, message) {
 // --- Multi-probe generation (Claude Haiku) ---
 
 const PROBE_SYSTEM =
-  'You are a Socratic writing coach. Given paragraphs from a writer\'s draft, generate one focused probe question per paragraph — the question a sharp colleague would ask: "wait, have you actually thought about...?" Questions must be specific to the text (never generic), under 25 words each.';
+  'You are a Socratic writing coach. Given paragraphs from a writer\'s draft, generate one focused probe question per paragraph — the question a sharp colleague would ask: "wait, have you actually thought about...?" Questions must be specific to the text (never generic), under 25 words each. The "passage" must be copied verbatim from the paragraph.';
 
 async function callClaudeForMultiProbe(paragraphs) {
   const paragraphsText = paragraphs
@@ -206,22 +252,32 @@ async function callClaudeForMultiProbe(paragraphs) {
     .join('\n\n');
 
   const userPrompt =
-    `Here are ${paragraphs.length} paragraph(s) from the writer's draft. Generate one probe question per paragraph.\n\n${paragraphsText}\n\nRespond ONLY as a JSON array:\n[\n  { "passage": "key phrase or sentence to highlight (max 2 sentences)", "question": "your probe question" },\n  ...\n]`;
+    `Here are ${paragraphs.length} paragraph(s) from the writer's draft. Generate one probe question per paragraph.\n\n${paragraphsText}\n\nRespond ONLY as a JSON array:\n[\n  { "passage": "key phrase or sentence to highlight, copied exactly (max 2 sentences)", "question": "your probe question" },\n  ...\n]`;
 
   const result = await callClaude(PROBE_MODEL, PROBE_SYSTEM, userPrompt);
 
   const jsonMatch = result.match(/\[[\s\S]*\]/);
-  if (!jsonMatch) throw new Error('No JSON array in response');
+  let parsed;
+  try {
+    parsed = jsonMatch && JSON.parse(jsonMatch[0]);
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed)) {
+    console.error('[TP bg] unparseable probe response:', result);
+    throw new Error('Got an unreadable answer from the model. Click refresh to try again.');
+  }
 
-  const parsed = JSON.parse(jsonMatch[0]);
-  if (!Array.isArray(parsed)) throw new Error('Expected array response');
-
-  return parsed.filter(p => p.passage && p.question);
+  return parsed.filter(p => p && typeof p.passage === 'string' && typeof p.question === 'string');
 }
 
 // --- Edit suggestion generation (Claude Sonnet) ---
 
 async function handleEditSuggestion(passage, question, userResponse, sendResponse) {
+  if (!CONFIG_OK) {
+    sendResponse({ type: 'EDIT_ERROR', error: 'not_configured' });
+    return;
+  }
   const remaining = await getRemainingCalls();
   if (remaining <= 0) {
     sendResponse({ type: 'EDIT_ERROR', error: 'limit_reached' });
@@ -229,7 +285,7 @@ async function handleEditSuggestion(passage, question, userResponse, sendRespons
   }
 
   const userPrompt =
-    `A writer was asked to examine the following passage from their work:\n\n<passage>\n${passage}\n</passage>\n\nThe probe question was:\n"${question}"\n\nThe writer's response was:\n"${userResponse}"\n\nBased on the writer's response, suggest a concrete revision to the passage that incorporates their refined thinking. Return ONLY the revised passage text — no preamble, no explanation. Match the writer's existing tone and style.`;
+    `A writer was asked to examine the following passage from their work:\n\n<passage>\n${passage}\n</passage>\n\nThe probe question was:\n<question>\n${question}\n</question>\n\nThe writer's response was:\n<response>\n${userResponse}\n</response>\n\nBased on the writer's response, suggest a concrete revision to the passage that incorporates their refined thinking. Return ONLY the revised passage text — no preamble, no explanation. Match the writer's existing tone and style.`;
 
   try {
     const result = await callClaude(EDIT_MODEL, null, userPrompt);
@@ -239,7 +295,7 @@ async function handleEditSuggestion(passage, question, userResponse, sendRespons
   }
 }
 
-// --- Shared Claude API fetch ---
+// --- Shared Claude API fetch (via the Cloudflare Worker) ---
 
 async function callClaude(model, systemPrompt, userPrompt) {
   const body = {
@@ -254,6 +310,7 @@ async function callClaude(model, systemPrompt, userPrompt) {
     headers: {
       'Content-Type': 'application/json',
       'x-probe-secret': PROBE_SECRET,
+      'x-install-id': await getInstallId(),
     },
     body: JSON.stringify(body),
   });
@@ -265,5 +322,7 @@ async function callClaude(model, systemPrompt, userPrompt) {
 
   const data = await res.json();
   await recordCall();
-  return data.content[0].text;
+  const text = data?.content?.find?.(b => b.type === 'text')?.text;
+  if (!text) throw new Error('Empty response from the model');
+  return text;
 }

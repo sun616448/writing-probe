@@ -67,6 +67,8 @@ function setupSidebar() {
     const { code } = e.detail;
     if (code === 'limit_reached') {
       setStatus('Monthly call limit reached. Resets next month.');
+    } else if (code === 'not_configured') {
+      setStatus('Thinking Probe isn\'t configured: config.js is missing from the extension folder (copy config.example.js).');
     } else if (code === 'need_screen_reader') {
       setStatus('One-time setup needed: in Google Docs open Tools → Accessibility settings → turn on "Screen reader support", then reload this page.');
     } else {
@@ -83,8 +85,9 @@ function setupSidebar() {
 
   function renderProbeCards(probes, replace) {
     if (replace) {
-      // Keep cards the user has already copied — only clear unactioned ones
-      const unactioned = probesList.querySelectorAll('.tp-probe-card:not(.tp-card-kept)');
+      // Only clear cards the user hasn't touched — keep any with a typed answer,
+      // a pending/returned suggestion, or a copied edit.
+      const unactioned = probesList.querySelectorAll('.tp-probe-card:not(.tp-card-kept):not(.tp-card-engaged)');
       unactioned.forEach(el => el.remove());
     }
     probes.forEach(probe => probesList.appendChild(createProbeCard(probe)));
@@ -155,6 +158,11 @@ function setupSidebar() {
     // Current suggestion for accept/dismiss handlers
     let currentSuggestion = null;
 
+    // Once the user starts answering, the card survives background re-scans
+    responseInput.addEventListener('input', () => {
+      card.classList.toggle('tp-card-engaged', responseInput.value.trim().length > 0 || currentSuggestion !== null);
+    });
+
     acceptBtn.addEventListener('click', () => {
       if (!currentSuggestion) return;
       document.dispatchEvent(new CustomEvent('tp:accept-edit', {
@@ -179,6 +187,7 @@ function setupSidebar() {
       const userResponse = responseInput.value.trim();
       if (!userResponse) return;
 
+      card.classList.add('tp-card-engaged');
       submitBtn.disabled = true;
       submitBtn.textContent = 'Thinking…';
       suggestionArea.hidden = true;
@@ -192,7 +201,9 @@ function setupSidebar() {
           if (!response || response.type === 'EDIT_ERROR') {
             const errMsg = response?.error === 'limit_reached'
               ? 'Monthly call limit reached.'
-              : (response?.error || 'Unknown error');
+              : response?.error === 'not_configured'
+                ? 'Extension is missing config.js.'
+                : (response?.error || chrome.runtime.lastError?.message || 'Unknown error');
             showToast(`Couldn't generate suggestion: ${errMsg}`);
             return;
           }

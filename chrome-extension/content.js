@@ -58,7 +58,7 @@
     if (message.type === 'PROBE_STARTED') {
       document.dispatchEvent(new CustomEvent('tp:probe-loading'));
     } else if (message.type === 'PROBES_READY') {
-      applyHighlights(message.probes);
+      applyHighlights(message.probes, message.replace);
       document.dispatchEvent(new CustomEvent('tp:probes-ready', {
         detail: { probes: message.probes, replace: message.replace },
       }));
@@ -127,7 +127,7 @@
     return el('div', { id: 'tp-sidebar' },
       el('div', { id: 'tp-panel' },
         el('div', { id: 'tp-header' },
-          el('span', { id: 'tp-title' }, 'Writing Probe'),
+          el('span', { id: 'tp-title' }, 'Thinking Probe'),
           spinner,
           refreshBtn,
           el('span', { id: 'tp-header-sep' }, '·'),
@@ -152,11 +152,12 @@
       debouncedFullScan();
       debouncedParaCheck();
     });
+    // No `attributes: true` — cursor blinks and our own highlight styling fire attribute
+    // mutations constantly, which kept resetting the debounce and re-reading the doc.
     observer.observe(editor, {
       childList: true,
       subtree: true,
       characterData: true,
-      attributes: true,
     });
   }
 
@@ -188,8 +189,9 @@
   // Note: .kix-paragraphrenderer may not exist in fully canvas-rendered docs.
   // Highlights are best-effort; the passage text in the sidebar is authoritative.
 
-  function applyHighlights(probes) {
-    clearHighlights();
+  // replace=true clears earlier highlights; otherwise new ones are added alongside them.
+  function applyHighlights(probes, replace) {
+    if (replace) clearHighlights();
     if (!probes || probes.length === 0) return;
 
     const paragraphs = document.querySelectorAll('.kix-paragraphrenderer');
@@ -205,8 +207,12 @@
           : pText.includes(passage.substring(0, 40));
       });
 
-      if (matchesAny) {
-        p.style.background = 'rgba(255, 200, 50, 0.35)';
+      if (matchesAny && !p.dataset.tpHighlighted) {
+        // Subtle amber underline (per spec), not an alarming fill
+        p.style.textDecoration = 'underline';
+        p.style.textDecorationColor = 'rgba(230, 160, 20, 0.7)';
+        p.style.textDecorationThickness = '2px';
+        p.style.textUnderlineOffset = '3px';
         p.dataset.tpHighlighted = '1';
         highlightedEls.push(p);
       }
@@ -215,7 +221,10 @@
 
   function clearHighlights() {
     highlightedEls.forEach((el) => {
-      el.style.background = '';
+      el.style.textDecoration = '';
+      el.style.textDecorationColor = '';
+      el.style.textDecorationThickness = '';
+      el.style.textUnderlineOffset = '';
       delete el.dataset.tpHighlighted;
     });
     highlightedEls = [];

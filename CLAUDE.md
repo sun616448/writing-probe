@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 The full specification lives in `PRD.MD`.
 
-## Planned File Structure
+## File Structure
 
 ```
 chrome-extension/
@@ -16,14 +16,15 @@ chrome-extension/
 ├── background.js          # Service worker — handles all Claude API calls
 ├── content.js             # Injected into Google Docs — DOM observer, sidebar injection
 ├── sidebar/
-│   ├── sidebar.html
-│   ├── sidebar.css
+│   ├── sidebar.css         # sidebar DOM is built in content.js (Trusted Types)
 │   └── sidebar.js         # Sidebar logic and message passing
+├── config.example.js      # copy to config.js (gitignored)
+├── onboarding/            # screen-reader-support setup page
 ├── icons/
 │   └── icon-*.png
 └── utils/
-    ├── debounce.js
-    └── googleDocsReader.js  # Extracts text from Google Docs DOM
+    └── debounce.js
+worker/                    # Cloudflare Worker proxy (wrangler.toml has rate limits)
 ```
 
 ## Architecture
@@ -47,19 +48,20 @@ document.querySelectorAll('.kix-paragraphrenderer')
 Watch `.kix-appview-editor` with `MutationObserver`. These class names are brittle and may change — this is the highest-risk part of the implementation.
 
 ### Triggering Logic
-- Debounce: **2500ms** after last keystroke
-- Minimum delta: **≥ 25 new words** since last API call
+- Debounce: **2500ms** after last keystroke (plus a 600ms new-paragraph check and one scan 3s after load)
+- Minimum change: **≥ 25 words** (added or removed) since last scan
 - Minimum document size: **≥ 50 words** total
-- Only send the **last ~300 words**, not the full document
-- Cache last analysis hash to skip unchanged content
+- Sends up to **6 not-yet-probed paragraphs** (≥ 10 words each) per scan, in one Haiku call
+- Per-tab state lives in `chrome.storage.session` (the MV3 worker is killed when idle), one scan per tab at a time
 
-### API Key
-- Stored in `chrome.storage.local` (user provides their own Anthropic key)
-- Prompt for key on first install; show "Add API key to get started" in sidebar if missing
+### API Key / Worker proxy
+- Calls go through a Cloudflare Worker (`worker/`) that holds `ANTHROPIC_API_KEY`; the extension never sees the key
+- `chrome-extension/config.js` (gitignored; copy `config.example.js`) holds `WORKER_URL`, `PROBE_SECRET`, `MONTHLY_CALL_LIMIT`
+- `PROBE_SECRET` ships inside the extension, so treat it as public. The Worker enforces the real limits: model allowlist, `max_tokens` cap, field allowlist, optional `ALLOWED_ORIGIN`, per-install/per-IP rate limits
+- Never commit `config.js` or a built zip (both gitignored)
 
 ## Key Constraints
 
-- **One active probe at a time** — clear previous highlight before setting a new one
 - **Highlight style:** subtle light amber underline, not alarming red
 - **Sidebar:** 320px fixed right panel; must not interfere with Google Docs toolbar or native sidebar
 - **MV3:** API calls must route through the background service worker due to MV3 CSP restrictions
@@ -68,10 +70,10 @@ Watch `.kix-appview-editor` with `MutationObserver`. These class names are britt
 
 ```json
 {
-  "permissions": ["storage", "activeTab", "scripting"],
+  "permissions": ["storage", "scripting"],
   "host_permissions": [
     "https://docs.google.com/*",
-    "https://api.anthropic.com/*"
+    "https://*.workers.dev/*"
   ]
 }
 ```
