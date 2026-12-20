@@ -42,9 +42,9 @@
     startObserver(editor);
     document.addEventListener('tp:accept-edit', handleAcceptEdit);
     console.log('[TP] init complete');
-    // Auto-trigger on load — give the doc 3s to finish rendering
+    // On load, give the doc 3s to render, then show cached questions / scan if the doc changed
     setTimeout(() => {
-      chrome.runtime.sendMessage({ type: 'PROBE_TRIGGER_PARA' }, () => void chrome.runtime.lastError);
+      chrome.runtime.sendMessage({ type: 'PROBE_LOAD' }, () => void chrome.runtime.lastError);
     }, 3000);
   }
 

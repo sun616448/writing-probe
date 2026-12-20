@@ -23,16 +23,24 @@ const MAX_PROBED_KEYS = 200;
 // (e.g. you were mid-sentence when it was first scanned and have since finished the thought).
 const REPROBE_GROWTH_WORDS = 15;
 
-// --- Per-tab state ---
-// Kept in chrome.storage.session, not memory: MV3 service workers are killed after ~30s idle,
-// which used to wipe word counts and the probed-paragraph list (→ repeat questions, extra calls).
+// --- Per-document state ---
+// Kept in chrome.storage.local, keyed by Google Doc ID, so it survives page reloads, new tabs
+// and the MV3 service worker being killed when idle. Includes the last questions shown, so a
+// reload re-displays them for free instead of paying for a fresh scan.
 
-const stateKey = (tabId) => `tab:${tabId}`;
+const MAX_CACHED_PROBES = 12;
+const stateKey = (docId) => `doc:${docId}`;
 
-async function getTabState(tabId) {
-  const key = stateKey(tabId);
-  const { [key]: s } = await chrome.storage.session.get(key);
+function docIdFromUrl(url) {
+  const m = /\/document\/(?:u\/\d+\/)?d\/([^/?#]+)/.exec(url || '');
+  return m ? m[1] : null;
+}
+
+async function getDocState(docId) {
+  const key = stateKey(docId);
+  const { [key]: s } = await chrome.storage.local.get(key);
   return {
+    lastProbes: s?.lastProbes || [],
     lastWordCount: s?.lastWordCount || 0,
     // paraKey → word count of the paragraph when it was last probed.
     // (Older saved state was a plain array of keys; treat those as 0 words.)
@@ -40,17 +48,18 @@ async function getTabState(tabId) {
   };
 }
 
-async function saveTabState(tabId, state) {
+async function saveDocState(docId, state) {
   const probedParas = [...state.probedParas.entries()].slice(-MAX_PROBED_KEYS);
-  await chrome.storage.session.set({
-    [stateKey(tabId)]: { lastWordCount: state.lastWordCount, probedParas },
+  await chrome.storage.local.set({
+    [stateKey(docId)]: {
+      lastWordCount: state.lastWordCount,
+      probedParas,
+      lastProbes: state.lastProbes.slice(-MAX_CACHED_PROBES),
+    },
   });
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(stateKey(tabId));
-  inFlight.delete(tabId);
-});
+chrome.tabs.onRemoved.addListener((tabId) => inFlight.delete(tabId));
 
 // First 80 chars of a paragraph — stable enough to detect "same paragraph" across triggers
 function paraKey(p) {
@@ -99,20 +108,29 @@ async function recordCall() {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab?.id;
+  const docId = docIdFromUrl(sender.tab?.url);
 
+  // Page load: show cached questions (free), then scan only if the doc changed enough since.
+  if (message.type === 'PROBE_LOAD') {
+    if (tabId && docId) handleLoad(tabId, docId);
+    return false;
+  }
+
+  // Typing pause: needs 25+ words of change since the last scan.
   if (message.type === 'PROBE_TRIGGER') {
-    if (tabId) triggerMultiProbe(tabId, false);
+    if (tabId && docId) triggerMultiProbe(tabId, docId, { skipDelta: false, replace: true });
     return false;
   }
 
+  // New paragraph appeared: scan new/grown paragraphs only.
   if (message.type === 'PROBE_TRIGGER_PARA') {
-    if (tabId) setTimeout(() => triggerMultiProbe(tabId, true), 300);
+    if (tabId && docId) setTimeout(() => triggerMultiProbe(tabId, docId, { skipDelta: true, replace: false }), 300);
     return false;
   }
 
+  // Refresh button — the only trigger allowed to re-ask about paragraphs already probed.
   if (message.type === 'PROBE_REFRESH') {
-    // triggerMultiProbe skips already-seen paragraphs and resets the cycle once all are exhausted
-    if (tabId) triggerMultiProbe(tabId, true, true);
+    if (tabId && docId) triggerMultiProbe(tabId, docId, { skipDelta: true, replace: true, allowReset: true });
     return false;
   }
 
@@ -129,7 +147,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // One scan per tab at a time — overlapping triggers (load + debounce + paragraph) are dropped.
 const inFlight = new Set();
 
-async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
+async function handleLoad(tabId, docId) {
+  const state = await getDocState(docId);
+  if (state.lastProbes.length > 0) {
+    push(tabId, { type: 'PROBES_READY', probes: state.lastProbes, replace: true, cached: true });
+    // Already seen this doc: only pay for a scan if it changed by 25+ words
+    return triggerMultiProbe(tabId, docId, { skipDelta: false, replace: false });
+  }
+  // First time opening this doc
+  return triggerMultiProbe(tabId, docId, { skipDelta: true, replace: true });
+}
+
+async function triggerMultiProbe(tabId, docId, { skipDelta, replace, allowReset = false }) {
   if (inFlight.has(tabId)) return;
   inFlight.add(tabId);
   try {
@@ -150,7 +179,7 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
     const text = cleanDocText(raw);
     const totalWords = countWords(text);
 
-    const state = await getTabState(tabId);
+    const state = await getDocState(docId);
     if (totalWords < MIN_TOTAL_WORDS) return;
     // Absolute change, so heavy deleting/rewriting also counts as "new" material
     if (!skipDelta && Math.abs(totalWords - state.lastWordCount) < MIN_DELTA_WORDS) return;
@@ -170,7 +199,7 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
     let newParas = allParas.filter(isEligible);
 
     // All paragraphs exhausted — reset cycle so refresh keeps rotating through new questions
-    if (newParas.length === 0 && allParas.length > 0 && skipDelta) {
+    if (newParas.length === 0 && allParas.length > 0 && allowReset) {
       state.probedParas.clear();
       newParas = allParas;
     }
@@ -179,7 +208,7 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
     state.lastWordCount = totalWords;
 
     if (paragraphs.length === 0) {
-      await saveTabState(tabId, state);
+      await saveDocState(docId, state);
       return;
     }
 
@@ -187,10 +216,18 @@ async function triggerMultiProbe(tabId, skipDelta, replace = !skipDelta) {
       state.probedParas.delete(paraKey(p)); // re-insert so it moves to the "newest" end
       state.probedParas.set(paraKey(p), countWords(p));
     }
-    await saveTabState(tabId, state);
+    await saveDocState(docId, state);
 
     push(tabId, { type: 'PROBE_STARTED' });
     const probes = await callClaudeForMultiProbe(paragraphs);
+
+    const fresh = await getDocState(docId);
+    const newKeys = new Set(probes.map(p => p.paraKey).filter(Boolean));
+    fresh.lastProbes = replace
+      ? probes
+      : [...fresh.lastProbes.filter(p => !newKeys.has(p.paraKey)), ...probes];
+    await saveDocState(docId, fresh);
+
     push(tabId, { type: 'PROBES_READY', probes, replace });
   } catch (err) {
     console.error('[TP bg] error:', err);
