@@ -1,4 +1,5 @@
 {
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkFuaqcjrhF2/Jr8lrP28PDHeYjVcFSTOP6ZowqXc/TBqDje9faQ5I3a6SDEfafV/RtkMfMzfKbjcITZ2CiLyL5oVPRxc3OxLkO1w7lNHCT4aiPRLaZZILKrn3KDFN08fQdw59Z8gazipAV+QsDs0GmOny5adH+QQwCaRnd4uXiXLIn/Qb8FYcWZ+DgCFT0Xnt8X7VsuZ31lTvT9wkhz06dMxldiukTFa82T8HEfcD6mjCX/7zzmvX/zz0MsBjTwsU48ZkWOhYLZyPZqBEQNX6Rz4cX/DX2KhSnWc97rFduIuCs1e9/HYhhcxuE0GwfimmXMlFZUbBmeu6JO4yGsicQIDAQAB",
   "manifest_version": 3,
   "name": "Thinking Probe",
   "version": "1.0.2",
@@ -44,7 +45,7 @@
     "128": "icons/icon-128.png"
   },
   "oauth2": {
-    "client_id": "REPLACE_WITH_YOUR_CLIENT_ID.apps.googleusercontent.com",
+    "client_id": "374387553493-rc11n7k3gp3ot9sm4gj9uk0aggnjc01m.apps.googleusercontent.com",
     "scopes": [
       "https://www.googleapis.com/auth/documents"
     ]
