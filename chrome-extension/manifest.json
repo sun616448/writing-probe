@@ -5,7 +5,8 @@
   "description": "Socratic writing coach for Google Docs — surfaces questions that probe the quality of your thinking.",
   "permissions": [
     "storage",
-    "scripting"
+    "scripting",
+    "identity"
   ],
   "host_permissions": [
     "https://docs.google.com/*",
@@ -21,6 +22,7 @@
       ],
       "js": [
         "utils/debounce.js",
+        "utils/docsLines.js",
         "content.js",
         "sidebar/sidebar.js"
       ],
@@ -40,5 +42,11 @@
   "icons": {
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
+  },
+  "oauth2": {
+    "client_id": "REPLACE_WITH_YOUR_CLIENT_ID.apps.googleusercontent.com",
+    "scopes": [
+      "https://www.googleapis.com/auth/documents"
+    ]
   }
 }

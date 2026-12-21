@@ -17,7 +17,6 @@
   const MAX_INIT_WAIT_MS = 15000;
   const POLL_INTERVAL_MS = 500;
 
-  let highlightedEls = [];
   let observer = null;
   let lastParaCount = -1; // -1 = not yet initialized
 
@@ -41,6 +40,8 @@
     injectSidebar();
     startObserver(editor);
     document.addEventListener('tp:accept-edit', handleAcceptEdit);
+    document.addEventListener('tp:focus-probe', handleFocusProbe);
+    watchForRedraws(editor);
     console.log('[TP] init complete');
     // On load, give the doc 3s to render, then show cached questions / scan if the doc changed
     setTimeout(() => {
@@ -50,15 +51,18 @@
 
   // --- Push messages from background ---
 
-  chrome.runtime.onMessage.addListener((message) => {
-    if (message.type === 'PROBE_STATUS') {
-      return; // diagnostic only, no-op in production
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    // Background asks for the doc text (read from Docs' SVG renderer; '' if unavailable)
+    if (message.type === 'GET_DOC_TEXT') {
+      let text = '';
+      try { text = window.tpDocs ? window.tpDocs.text() : ''; } catch (err) { console.warn('[TP] text read failed', err); }
+      sendResponse({ text });
+      return false;
     }
     console.log('[TP] message from background:', message.type, message);
     if (message.type === 'PROBE_STARTED') {
       document.dispatchEvent(new CustomEvent('tp:probe-loading'));
     } else if (message.type === 'PROBES_READY') {
-      applyHighlights(message.probes, message.replace);
       document.dispatchEvent(new CustomEvent('tp:probes-ready', {
         detail: { probes: message.probes, replace: message.replace },
       }));
@@ -186,55 +190,88 @@
   }
 
   // --- Inline highlights ---
-  // Note: .kix-paragraphrenderer may not exist in fully canvas-rendered docs.
-  // Highlights are best-effort; the passage text in the sidebar is authoritative.
+  // A fixed overlay, clipped to the editor, draws an amber underline under each open card's passage.
+  // Positions come from Docs' SVG line rects (utils/docsLines.js). Nothing is written to the doc.
+  // Which passages to draw is read straight from the sidebar's cards, so dismissing/applying a
+  // card removes its highlight automatically.
 
-  // replace=true clears earlier highlights; otherwise new ones are added alongside them.
-  function applyHighlights(probes, replace) {
-    if (replace) clearHighlights();
-    if (!probes || probes.length === 0) return;
+  let overlay = null;
+  let redrawQueued = false;
 
-    const paragraphs = document.querySelectorAll('.kix-paragraphrenderer');
-    paragraphs.forEach((p) => {
-      const pText = p.innerText || '';
-      const matchesAny = probes.some(({ passage }) => {
-        const sentences = passage
-          .split(/(?<=[.!?])\s+/)
-          .map(s => s.trim())
-          .filter(s => s.length > 10);
-        return sentences.length > 0
-          ? sentences.some(s => pText.includes(s))
-          : pText.includes(passage.substring(0, 40));
-      });
+  function ensureOverlay() {
+    if (overlay && overlay.isConnected) return overlay;
+    overlay = document.createElement('div');
+    overlay.id = 'tp-highlight-layer';
+    document.body.appendChild(overlay);
+    return overlay;
+  }
 
-      if (matchesAny && !p.dataset.tpHighlighted) {
-        // Subtle amber underline (per spec), not an alarming fill
-        p.style.textDecoration = 'underline';
-        p.style.textDecorationColor = 'rgba(230, 160, 20, 0.7)';
-        p.style.textDecorationThickness = '2px';
-        p.style.textUnderlineOffset = '3px';
-        p.dataset.tpHighlighted = '1';
-        highlightedEls.push(p);
-      }
+  function scheduleRedraw() {
+    if (redrawQueued) return;
+    redrawQueued = true;
+    requestAnimationFrame(() => {
+      redrawQueued = false;
+      redrawHighlights();
     });
   }
 
-  function clearHighlights() {
-    highlightedEls.forEach((el) => {
-      el.style.textDecoration = '';
-      el.style.textDecorationColor = '';
-      el.style.textDecorationThickness = '';
-      el.style.textUnderlineOffset = '';
-      delete el.dataset.tpHighlighted;
-    });
-    highlightedEls = [];
+  function redrawHighlights() {
+    const editor = document.querySelector(EDITOR_SELECTOR);
+    const layer = ensureOverlay();
+    layer.replaceChildren();
+    if (!editor || !window.tpDocs) return;
+
+    const clip = editor.getBoundingClientRect();
+    layer.style.left = `${clip.left}px`;
+    layer.style.top = `${clip.top}px`;
+    layer.style.width = `${clip.width}px`;
+    layer.style.height = `${clip.height}px`;
+
+    const cards = document.querySelectorAll('#tp-probes-list .tp-probe-card:not(.tp-card-applied)');
+    for (const card of cards) {
+      const passage = card.dataset.passage;
+      if (!passage) continue;
+      const { boxes } = window.tpDocs.boxes(passage);
+      card.classList.toggle('tp-card-offscreen', boxes.length === 0);
+      for (const b of boxes) {
+        const mark = document.createElement('div');
+        mark.className = 'tp-mark' + (card.classList.contains('tp-card-active') ? ' tp-mark-active' : '');
+        mark.style.left = `${b.left - clip.left}px`;
+        mark.style.top = `${b.top - clip.top}px`;
+        mark.style.width = `${b.width}px`;
+        mark.style.height = `${b.height}px`;
+        layer.appendChild(mark);
+      }
+    }
+  }
+
+  function watchForRedraws(editor) {
+    editor.addEventListener('scroll', scheduleRedraw, { passive: true, capture: true });
+    window.addEventListener('resize', scheduleRedraw, { passive: true });
+    // Docs re-renders tiles on edit/zoom; the sidebar adds/removes cards
+    new MutationObserver(scheduleRedraw).observe(editor, { childList: true, subtree: true, attributes: true, attributeFilter: ['transform', 'aria-label'] });
+    const list = document.getElementById('tp-probes-list');
+    if (list) new MutationObserver(scheduleRedraw).observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  }
+
+  // Card clicked → scroll the doc to its passage
+  function handleFocusProbe(e) {
+    const { passage } = e.detail || {};
+    const { anchor } = window.tpDocs ? window.tpDocs.boxes(passage) : { anchor: null };
+    if (anchor) {
+      anchor.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scheduleRedraw();
+    } else {
+      document.dispatchEvent(new CustomEvent('tp:toast', {
+        detail: { message: 'That passage is on a page that isn\'t loaded — scroll near it and it will highlight.' },
+      }));
+    }
   }
 
   // --- Accept edit: copy suggestion to clipboard ---
 
   function handleAcceptEdit(e) {
     const { suggestion } = e.detail;
-    clearHighlights();
 
     // Use a hidden textarea + execCommand — works in content scripts where
     // navigator.clipboard is restricted without explicit user-gesture focus.

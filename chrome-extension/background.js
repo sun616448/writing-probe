@@ -134,6 +134,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  // One-click apply / undo via the Google Docs API
+  if (message.type === 'APPLY_EDIT') {
+    if (!docId) {
+      sendResponse({ ok: false, error: 'Couldn\'t tell which document this is.' });
+      return false;
+    }
+    applyEdit(docId, message.original, message.replacement)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (message.type === 'RESPONSE_SUBMITTED') {
     // Don't touch the word-count baseline here: resetting it to 0 used to force a
     // full (paid) re-scan on the next doc change even when nothing new was written.
@@ -260,46 +272,22 @@ function completeSentencesOnly(p) {
 // screen reader support is enabled (Tools → Accessibility → Turn on screen reader support).
 // Without it, selectAll captures only the document title from the title <div>.
 async function extractDocText(tabId) {
+  // Preferred: the content script reads Docs' SVG paragraph groups (utils/docsLines.js) —
+  // real paragraphs, no selection side effects, never includes our sidebar.
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'GET_DOC_TEXT' });
+    if (res?.text && res.text.trim()) return res.text;
+  } catch (err) {
+    console.warn('[TP bg] content script text read failed, falling back', err);
+  }
+
+  // Fallback: select-all in the page's main world (needs screen reader support on)
   const results = await chrome.scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
     func: () => {
       if (!document.querySelector('.kix-appview-editor')) return '';
 
-      // Preferred source: Docs' SVG renderer draws each visible line as a <rect aria-label="…">,
-      // grouped per paragraph in <g role="paragraph">, one <svg> per page. Reading these gives
-      // real paragraphs, doesn't touch the user's selection, and doesn't pick up our sidebar.
-      // Docs only renders pages near the viewport, so this covers what the writer is looking at.
-      const END = /[.!?…:]["'”’)\]]*$/;
-      const wc = (s) => s.split(/\s+/).filter(Boolean).length;
-      const items = [];
-      document.querySelectorAll('.kix-appview-editor svg').forEach((svg, page) => {
-        svg.querySelectorAll('g[role="paragraph"]').forEach((g) => {
-          const t = [...g.querySelectorAll('rect[aria-label]')]
-            .map((r) => r.getAttribute('aria-label'))
-            .join(' ').replace(/\s+/g, ' ').trim();
-          if (t) items.push({ t, page });
-        });
-      });
-      if (items.length > 0) {
-        // Re-join a paragraph split by a page break (skipping short header/footer lines between).
-        const out = [];
-        let lastLong = -1;
-        for (const it of items) {
-          const prev = out[lastLong];
-          if (wc(it.t) >= 4 && prev && it.page > prev.page && !END.test(prev.t) &&
-              out.slice(lastLong + 1).every((x) => wc(x.t) < 4)) {
-            prev.t += ' ' + it.t;
-            prev.page = it.page;
-            continue;
-          }
-          out.push({ ...it });
-          if (wc(it.t) >= 4) lastLong = out.length - 1;
-        }
-        return out.map((x) => x.t).join('\n');
-      }
-
-      // Fallback for older renderers: select-all (needs screen reader support on).
       // Hide our sidebar during the (synchronous, no-repaint) selection so its questions
       // never get read back in as document text.
       const sidebar = document.getElementById('tp-sidebar-container');
@@ -427,4 +415,109 @@ async function callClaude(model, systemPrompt, userPrompt) {
   const text = data?.content?.find?.(b => b.type === 'text')?.text;
   if (!text) throw new Error('Empty response from the model');
   return text;
+}
+
+// --- One-click apply (Google Docs API) ---
+// Uses chrome.identity with the oauth2 block in manifest.json (scope: documents).
+// Replaces the passage only if it appears exactly once, and pins the edit to the revision we
+// counted against so a concurrent change can't make us edit the wrong place.
+
+const DOCS_API = 'https://docs.googleapis.com/v1/documents';
+
+function applyConfigured() {
+  const id = chrome.runtime.getManifest().oauth2?.client_id || '';
+  return id && !id.startsWith('REPLACE');
+}
+
+async function getGoogleToken() {
+  const { token } = await chrome.identity.getAuthToken({ interactive: true });
+  if (!token) throw new Error('Google sign-in was cancelled.');
+  return token;
+}
+
+async function docsFetch(url, options, retry = true) {
+  const token = await getGoogleToken();
+  const res = await fetch(url, {
+    ...options,
+    headers: { ...(options?.headers || {}), Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  });
+  if (res.status === 401 && retry) {
+    await chrome.identity.removeCachedAuthToken({ token });
+    return docsFetch(url, options, false);
+  }
+  return res;
+}
+
+// All paragraph text in the doc, across every tab and inside tables
+function collectParagraphTexts(doc) {
+  const texts = [];
+  const walkContent = (content = []) => {
+    for (const el of content) {
+      if (el.paragraph) {
+        texts.push((el.paragraph.elements || []).map(e => e.textRun?.content || '').join(''));
+      } else if (el.table) {
+        for (const row of el.table.tableRows || []) {
+          for (const cell of row.tableCells || []) walkContent(cell.content);
+        }
+      } else if (el.tableOfContents) {
+        walkContent(el.tableOfContents.content);
+      }
+    }
+  };
+  const walkTabs = (tabs = []) => {
+    for (const tab of tabs) {
+      walkContent(tab.documentTab?.body?.content);
+      walkTabs(tab.childTabs);
+    }
+  };
+  if (doc.tabs) walkTabs(doc.tabs);
+  else walkContent(doc.body?.content);
+  return texts;
+}
+
+function countOccurrences(haystack, needle) {
+  let n = 0;
+  for (let i = haystack.indexOf(needle); i !== -1; i = haystack.indexOf(needle, i + needle.length)) n++;
+  return n;
+}
+
+async function applyEdit(docId, original, replacement) {
+  if (!applyConfigured()) return { ok: false, error: 'apply_not_configured' };
+  original = (original || '').trim();
+  replacement = (replacement || '').trim();
+  if (!original || !replacement) return { ok: false, error: 'Nothing to apply.' };
+
+  const getRes = await docsFetch(`${DOCS_API}/${encodeURIComponent(docId)}?includeTabsContent=true`);
+  if (getRes.status === 403 || getRes.status === 404) {
+    return { ok: false, error: 'You need edit access to this doc to apply changes.' };
+  }
+  if (!getRes.ok) return { ok: false, error: `Google Docs error ${getRes.status}` };
+  const doc = await getRes.json();
+
+  const count = collectParagraphTexts(doc).reduce((n, t) => n + countOccurrences(t, original), 0);
+  if (count === 0) {
+    return { ok: false, error: 'Couldn\'t find that passage in the doc — it may have changed. Use Copy instead.' };
+  }
+  if (count > 1) {
+    return { ok: false, error: `That passage appears ${count} times, so I won't guess which one. Use Copy instead.` };
+  }
+
+  const updRes = await docsFetch(`${DOCS_API}/${encodeURIComponent(docId)}:batchUpdate`, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: [{ replaceAllText: { containsText: { text: original, matchCase: true }, replaceText: replacement } }],
+      writeControl: { requiredRevisionId: doc.revisionId },
+    }),
+  });
+  if (updRes.status === 400) {
+    const err = await updRes.json().catch(() => ({}));
+    if (/revision/i.test(err?.error?.message || '')) {
+      return { ok: false, error: 'The doc changed while applying — try again.' };
+    }
+    return { ok: false, error: err?.error?.message || 'Google Docs rejected the edit.' };
+  }
+  if (!updRes.ok) return { ok: false, error: `Google Docs error ${updRes.status}` };
+  const data = await updRes.json();
+  const changed = data?.replies?.[0]?.replaceAllText?.occurrencesChanged || 0;
+  return changed === 1 ? { ok: true } : { ok: false, error: 'The edit didn\'t apply — use Copy instead.' };
 }

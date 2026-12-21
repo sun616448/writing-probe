@@ -105,6 +105,11 @@ function setupSidebar() {
     const card = document.createElement('div');
     card.className = 'tp-probe-card';
     if (paraKey) card.dataset.paraKey = paraKey;
+    card.dataset.passage = passage; // content.js reads this to draw the in-doc highlight
+
+    // Hover → emphasise this card's highlight; click the quote → jump to it in the doc
+    card.addEventListener('mouseenter', () => card.classList.add('tp-card-active'));
+    card.addEventListener('mouseleave', () => card.classList.remove('tp-card-active'));
 
     // Dismiss card button
     const dismissCardBtn = document.createElement('button');
@@ -116,6 +121,10 @@ function setupSidebar() {
     const passageEl = document.createElement('blockquote');
     passageEl.className = 'tp-card-passage';
     passageEl.textContent = passage;
+    passageEl.title = 'Show in document';
+    passageEl.addEventListener('click', () => {
+      document.dispatchEvent(new CustomEvent('tp:focus-probe', { detail: { passage } }));
+    });
 
     // Probe question
     const questionEl = document.createElement('div');
@@ -144,14 +153,19 @@ function setupSidebar() {
     const editActions = document.createElement('div');
     editActions.className = 'tp-card-edit-actions';
 
+    const applyBtn = document.createElement('button');
+    applyBtn.className = 'tp-card-accept';
+    applyBtn.textContent = 'Apply to doc';
+
     const acceptBtn = document.createElement('button');
-    acceptBtn.className = 'tp-card-accept';
-    acceptBtn.textContent = 'Copy & Paste';
+    acceptBtn.className = 'tp-card-dismiss-edit';
+    acceptBtn.textContent = 'Copy';
 
     const dismissEditBtn = document.createElement('button');
     dismissEditBtn.className = 'tp-card-dismiss-edit';
     dismissEditBtn.textContent = 'Dismiss';
 
+    editActions.appendChild(applyBtn);
     editActions.appendChild(acceptBtn);
     editActions.appendChild(dismissEditBtn);
     suggestionArea.appendChild(suggestionEl);
@@ -183,13 +197,67 @@ function setupSidebar() {
       acceptBtn.textContent = 'Copied!';
       acceptBtn.disabled = true;
       setTimeout(() => {
-        acceptBtn.textContent = 'Copy & Paste';
+        acceptBtn.textContent = 'Copy';
         acceptBtn.disabled = false;
       }, 2000);
     });
 
     dismissEditBtn.addEventListener('click', () => {
       card.remove();
+    });
+
+    // --- One-click apply / undo (Google Docs API via background) ---
+    let applied = null; // { from, to } once applied, for undo
+
+    function sendApply(original, replacement, done) {
+      chrome.runtime.sendMessage({ type: 'APPLY_EDIT', original, replacement }, (res) => {
+        if (chrome.runtime.lastError) res = { ok: false, error: chrome.runtime.lastError.message };
+        done(res || { ok: false, error: 'No response' });
+      });
+    }
+
+    function applyErrorText(err) {
+      if (err === 'apply_not_configured') return 'One-click apply isn\'t set up yet — use Copy for now.';
+      return err || 'Couldn\'t apply the edit.';
+    }
+
+    applyBtn.addEventListener('click', () => {
+      if (!currentSuggestion) return;
+
+      if (applied) { // Undo
+        applyBtn.disabled = true;
+        applyBtn.textContent = 'Undoing…';
+        sendApply(applied.to, applied.from, (res) => {
+          applyBtn.disabled = false;
+          if (!res.ok) {
+            applyBtn.textContent = 'Undo';
+            showToast(applyErrorText(res.error));
+            return;
+          }
+          applied = null;
+          card.classList.remove('tp-card-applied');
+          applyBtn.textContent = 'Apply to doc';
+          showToast('Reverted to your original wording.');
+        });
+        return;
+      }
+
+      // Use the passage exactly as it appears in the doc (fixes quote/spacing drift in the model's quote)
+      const original = (window.tpDocs && window.tpDocs.resolve(passage)) || passage;
+      applyBtn.disabled = true;
+      applyBtn.textContent = 'Applying…';
+      sendApply(original, currentSuggestion, (res) => {
+        applyBtn.disabled = false;
+        if (!res.ok) {
+          applyBtn.textContent = 'Apply to doc';
+          showToast(applyErrorText(res.error));
+          return;
+        }
+        applied = { from: original, to: currentSuggestion };
+        card.classList.add('tp-card-applied', 'tp-card-kept');
+        applyBtn.textContent = 'Undo';
+        showToast('Applied to your doc.');
+      });
     });
 
     submitBtn.addEventListener('click', () => {

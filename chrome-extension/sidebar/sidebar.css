@@ -269,3 +269,27 @@
   line-height: 1.45;
   border-left: 2px solid #62a862;
 }
+
+/* ---- In-document highlights (drawn by content.js over the Docs editor) ---- */
+#tp-highlight-layer {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 5;
+}
+.tp-mark {
+  position: absolute;
+  background: rgba(255, 200, 50, 0.12);
+  border-bottom: 2px solid rgba(230, 160, 20, 0.75);
+  border-radius: 1px;
+  transition: background 0.15s;
+}
+.tp-mark-active {
+  background: rgba(255, 200, 50, 0.32);
+}
+
+.tp-card-passage { cursor: pointer; }
+.tp-card-passage:hover { background: #f8f1d6; }
+.tp-card-active { border-left-color: #e0a814; }
+.tp-card-applied { opacity: 0.75; border-left-color: #8fbf8f; }
+.tp-card-applied .tp-card-passage { text-decoration: line-through; text-decoration-color: #bbb; }

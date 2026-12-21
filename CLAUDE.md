@@ -23,7 +23,8 @@ chrome-extension/
 ├── icons/
 │   └── icon-*.png
 └── utils/
-    └── debounce.js
+    ├── debounce.js
+    └── docsLines.js       # reads text + on-screen positions from Docs' SVG renderer
 worker/                    # Cloudflare Worker proxy (wrangler.toml has rate limits)
 ```
 
@@ -40,12 +41,13 @@ All Claude API calls go through `background.js` (service worker) — never direc
 - **Probe generation** (`claude-haiku-*`): fast, cheap — identifies the weakest passage and returns `{ passage, question }` as JSON
 - **Edit suggestion** (`claude-sonnet-*`): higher quality — returns only the revised passage text, no preamble
 
-### Google Docs Text Extraction
-Google Docs uses a canvas/DOM hybrid — not a standard `<textarea>`. Extract text via:
-```js
-document.querySelectorAll('.kix-paragraphrenderer')
-```
-Watch `.kix-appview-editor` with `MutationObserver`. These class names are brittle and may change — this is the highest-risk part of the implementation.
+### Google Docs Text Extraction & Highlights
+Docs' SVG renderer draws each visible line (or styled run) as `rect[aria-label][data-font-css]`, grouped in `g[role="paragraph"]`, one `svg` per rendered page inside `.kix-appview-editor`. `utils/docsLines.js` rebuilds paragraphs from these (joining runs on the same line, re-joining paragraphs split by page breaks) and computes per-word screen boxes with canvas `measureText`. Only pages near the viewport are rendered. Fallback: `execCommand('selectAll')` in the MAIN world (needs screen reader support). These internals are brittle — the highest-risk part of the implementation.
+
+Highlights are a fixed overlay (`#tp-highlight-layer`) clipped to the editor, redrawn on scroll/resize/mutations, for every open card's `data-passage`. Nothing is written to the doc.
+
+### One-click apply
+`APPLY_EDIT` → background gets a token via `chrome.identity.getAuthToken` (manifest `oauth2`, scope `documents`), counts occurrences via `GET documents/{id}?includeTabsContent=true`, and only if exactly 1, runs `replaceAllText` pinned with `writeControl.requiredRevisionId`. Undo is the reverse replace. A `REPLACE…` client_id means "not configured" → UI falls back to Copy.
 
 ### Triggering Logic
 - Debounce: **2500ms** after last keystroke (plus a 600ms new-paragraph check and one scan 3s after load)
@@ -62,7 +64,7 @@ Watch `.kix-appview-editor` with `MutationObserver`. These class names are britt
 
 ## Key Constraints
 
-- **Highlight style:** subtle light amber underline, not alarming red
+- **Highlight style:** subtle light amber underline over the exact words, not alarming red
 - **Sidebar:** 320px fixed right panel; must not interfere with Google Docs toolbar or native sidebar
 - **MV3:** API calls must route through the background service worker due to MV3 CSP restrictions
 
@@ -70,7 +72,7 @@ Watch `.kix-appview-editor` with `MutationObserver`. These class names are britt
 
 ```json
 {
-  "permissions": ["storage", "scripting"],
+  "permissions": ["storage", "scripting", "identity"],
   "host_permissions": [
     "https://docs.google.com/*",
     "https://*.workers.dev/*"
