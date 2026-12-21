@@ -205,6 +205,7 @@ async function triggerMultiProbe(tabId, docId, { skipDelta, replace, allowReset 
     }
 
     const paragraphs = newParas.slice(-MAX_PARA_PROBES);
+    console.log('[TP bg] sending paragraphs:', paragraphs.map(p => p.slice(0, 40) + ' … ' + p.slice(-40)));
     state.lastWordCount = totalWords;
 
     if (paragraphs.length === 0) {
@@ -264,6 +265,41 @@ async function extractDocText(tabId) {
     world: 'MAIN',
     func: () => {
       if (!document.querySelector('.kix-appview-editor')) return '';
+
+      // Preferred source: Docs' SVG renderer draws each visible line as a <rect aria-label="…">,
+      // grouped per paragraph in <g role="paragraph">, one <svg> per page. Reading these gives
+      // real paragraphs, doesn't touch the user's selection, and doesn't pick up our sidebar.
+      // Docs only renders pages near the viewport, so this covers what the writer is looking at.
+      const END = /[.!?…:]["'”’)\]]*$/;
+      const wc = (s) => s.split(/\s+/).filter(Boolean).length;
+      const items = [];
+      document.querySelectorAll('.kix-appview-editor svg').forEach((svg, page) => {
+        svg.querySelectorAll('g[role="paragraph"]').forEach((g) => {
+          const t = [...g.querySelectorAll('rect[aria-label]')]
+            .map((r) => r.getAttribute('aria-label'))
+            .join(' ').replace(/\s+/g, ' ').trim();
+          if (t) items.push({ t, page });
+        });
+      });
+      if (items.length > 0) {
+        // Re-join a paragraph split by a page break (skipping short header/footer lines between).
+        const out = [];
+        let lastLong = -1;
+        for (const it of items) {
+          const prev = out[lastLong];
+          if (wc(it.t) >= 4 && prev && it.page > prev.page && !END.test(prev.t) &&
+              out.slice(lastLong + 1).every((x) => wc(x.t) < 4)) {
+            prev.t += ' ' + it.t;
+            prev.page = it.page;
+            continue;
+          }
+          out.push({ ...it });
+          if (wc(it.t) >= 4) lastLong = out.length - 1;
+        }
+        return out.map((x) => x.t).join('\n');
+      }
+
+      // Fallback for older renderers: select-all (needs screen reader support on).
       // Hide our sidebar during the (synchronous, no-repaint) selection so its questions
       // never get read back in as document text.
       const sidebar = document.getElementById('tp-sidebar-container');
@@ -303,7 +339,7 @@ function push(tabId, message) {
 // --- Multi-probe generation (Claude Haiku) ---
 
 const PROBE_SYSTEM =
-  'You are a Socratic writing coach. Given paragraphs from a writer\'s draft, generate one focused probe question per paragraph — the question a sharp colleague would ask: "wait, have you actually thought about...?" Questions must be specific to the text (never generic), under 25 words each. The "passage" must be copied verbatim from the paragraph.';
+  'You are a Socratic writing coach. Given paragraphs from a writer\'s draft, generate one focused probe question per paragraph — the question a sharp colleague would ask: "wait, have you actually thought about...?" Questions must be specific to the text (never generic), under 25 words each. The "passage" must be copied verbatim from the paragraph — never shortened or ended with an ellipsis.';
 
 async function callClaudeForMultiProbe(paragraphs) {
   const paragraphsText = paragraphs
@@ -332,7 +368,8 @@ async function callClaudeForMultiProbe(paragraphs) {
     .map((p, i) => {
       // Tag each probe with its paragraph so the sidebar can swap out an outdated card
       const para = paragraphs[(Number(p.index) || i + 1) - 1];
-      return { passage: p.passage, question: p.question, paraKey: para ? paraKey(para) : null };
+      const passage = p.passage.replace(/\s*(\.\.\.|…)\s*$/, '').trim();
+      return { passage, question: p.question, paraKey: para ? paraKey(para) : null };
     });
 }
 
