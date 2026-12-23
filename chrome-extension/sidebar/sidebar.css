@@ -301,10 +301,5 @@
 }
 .tp-mark-applied.tp-mark-fresh {
   background: rgba(90, 180, 110, 0.38);
-  animation: tp-mark-in 0.35s ease-out;
 }
 .tp-mark-applied.tp-mark-active { background: rgba(90, 180, 110, 0.3); }
-@keyframes tp-mark-in { from { opacity: 0; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) {
-  .tp-mark-applied.tp-mark-fresh { animation: none; }
-}
