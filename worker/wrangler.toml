@@ -2,6 +2,10 @@ name = "writing-probe"
 main = "index.js"
 compatibility_date = "2024-01-01"
 
+# Only accept requests from the Thinking Probe extension (store and unpacked share this ID via manifest "key")
+[vars]
+ALLOWED_ORIGIN = "chrome-extension://loclkneiopjiofgjhkifilogpghoajgm"
+
 # Rate limits (Cloudflare Workers Rate Limiting API). `period` must be 10 or 60 seconds.
 # namespace_id is any integer you pick, unique within your Cloudflare account.
 [[ratelimits]]
