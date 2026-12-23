@@ -88,3 +88,7 @@ Highlights are a fixed overlay (`#tp-highlight-layer`) clipped to the editor, re
 4. Open a Google Doc to test
 
 After any code change, click the refresh icon on the extension card in `chrome://extensions`, then reload the Google Doc tab.
+
+## Commits
+
+Never add a `Co-Authored-By: Claude` line or any other Claude/AI attribution to commit messages or pull requests in this repo.
