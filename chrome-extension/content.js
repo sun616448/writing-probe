@@ -197,6 +197,14 @@
 
   let overlay = null;
   let redrawQueued = false;
+  const FRESH_MS = 4000;
+
+  // An edit was just applied: Docs takes a moment to show it (the mutation observer redraws
+  // when it does); redraw again once the bright "fresh" period ends so it settles to light green.
+  document.addEventListener('tp:edit-applied', () => {
+    scheduleRedraw();
+    setTimeout(scheduleRedraw, FRESH_MS + 50);
+  });
 
   function ensureOverlay() {
     if (overlay && overlay.isConnected) return overlay;
@@ -227,15 +235,24 @@
     layer.style.width = `${clip.width}px`;
     layer.style.height = `${clip.height}px`;
 
-    const cards = document.querySelectorAll('#tp-probes-list .tp-probe-card:not(.tp-card-applied)');
+    const cards = document.querySelectorAll('#tp-probes-list .tp-probe-card');
     for (const card of cards) {
-      const passage = card.dataset.passage;
-      if (!passage) continue;
-      const { boxes } = window.tpDocs.boxes(passage);
+      // Applied cards highlight the NEW wording in green (bright for the first few seconds),
+      // so it's obvious what changed. Others highlight the passage being questioned.
+      const applied = card.classList.contains('tp-card-applied') && card.dataset.appliedText;
+      const target = applied
+        ? card.dataset.appliedText.split('\n').map(s => s.trim()).find(Boolean)
+        : card.dataset.passage;
+      if (!target) continue;
+      const { boxes } = window.tpDocs.boxes(target);
       card.classList.toggle('tp-card-offscreen', boxes.length === 0);
+      const fresh = applied && Date.now() - Number(card.dataset.appliedAt || 0) < FRESH_MS;
       for (const b of boxes) {
         const mark = document.createElement('div');
-        mark.className = 'tp-mark' + (card.classList.contains('tp-card-active') ? ' tp-mark-active' : '');
+        mark.className = 'tp-mark'
+          + (applied ? ' tp-mark-applied' : '')
+          + (fresh ? ' tp-mark-fresh' : '')
+          + (card.classList.contains('tp-card-active') ? ' tp-mark-active' : '');
         mark.style.left = `${b.left - clip.left}px`;
         mark.style.top = `${b.top - clip.top}px`;
         mark.style.width = `${b.width}px`;

@@ -293,3 +293,18 @@
 .tp-card-active { border-left-color: #e0a814; }
 .tp-card-applied { opacity: 0.75; border-left-color: #8fbf8f; }
 .tp-card-applied .tp-card-passage { text-decoration: line-through; text-decoration-color: #bbb; }
+
+/* Applied edit: the new wording, in green — bright at first, then light until dismissed/undone */
+.tp-mark-applied {
+  background: rgba(90, 180, 110, 0.14);
+  border-bottom-color: rgba(60, 150, 80, 0.75);
+}
+.tp-mark-applied.tp-mark-fresh {
+  background: rgba(90, 180, 110, 0.38);
+  animation: tp-mark-in 0.35s ease-out;
+}
+.tp-mark-applied.tp-mark-active { background: rgba(90, 180, 110, 0.3); }
+@keyframes tp-mark-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .tp-mark-applied.tp-mark-fresh { animation: none; }
+}

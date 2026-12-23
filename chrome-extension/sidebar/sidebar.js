@@ -236,6 +236,8 @@ function setupSidebar() {
           }
           applied = null;
           card.classList.remove('tp-card-applied');
+          delete card.dataset.appliedText;
+          delete card.dataset.appliedAt;
           applyBtn.textContent = 'Apply to doc';
           showToast('Reverted to your original wording.');
         });
@@ -254,9 +256,12 @@ function setupSidebar() {
           return;
         }
         applied = { from: original, to: currentSuggestion };
+        card.dataset.appliedText = currentSuggestion.trim();
+        card.dataset.appliedAt = String(Date.now());
         card.classList.add('tp-card-applied', 'tp-card-kept');
+        document.dispatchEvent(new CustomEvent('tp:edit-applied'));
         applyBtn.textContent = 'Undo';
-        showToast('Applied to your doc.');
+        showToast('Applied — the new wording is highlighted in green.');
       });
     });
 
