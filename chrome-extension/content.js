@@ -246,6 +246,9 @@
       if (!target) continue;
       const { boxes } = window.tpDocs.boxes(target);
       card.classList.toggle('tp-card-offscreen', boxes.length === 0);
+      // Remember where in the doc this passage sits, so clicking the card later can jump
+      // straight there even after Docs has unloaded that page
+      if (boxes.length) card.dataset.docY = String(editor.scrollTop + boxes[0].top - clip.top);
       const fresh = applied && Date.now() - Number(card.dataset.appliedAt || 0) < FRESH_MS;
       for (const b of boxes) {
         const mark = document.createElement('div');
@@ -272,17 +275,67 @@
   }
 
   // Card clicked → scroll the doc to its passage
-  function handleFocusProbe(e) {
-    const { passage } = e.detail || {};
-    const { anchor } = window.tpDocs ? window.tpDocs.boxes(passage) : { anchor: null };
-    if (anchor) {
+  // Docs only renders pages near the viewport, so a passage on another page has no on-screen
+  // element yet. Try, in order: (1) it's already rendered, (2) jump to where we last saw it
+  // (card.dataset.docY, recorded by redrawHighlights), (3) sweep the doc two screens at a time
+  // until Docs renders it. Each step waits briefly for Docs to draw the new pages.
+  let focusRun = 0;
+
+  function cardTarget(card, passage) {
+    if (card?.classList.contains('tp-card-applied') && card.dataset.appliedText) {
+      return card.dataset.appliedText.split('\n').map(s => s.trim()).find(Boolean);
+    }
+    return passage;
+  }
+
+  async function handleFocusProbe(e) {
+    const { passage, card } = e.detail || {};
+    const scroller = document.querySelector(EDITOR_SELECTOR);
+    const target = cardTarget(card, passage);
+    if (!scroller || !window.tpDocs || !target) return;
+    const run = ++focusRun; // a newer click cancels an older search
+
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const tryFocus = () => {
+      const { anchor } = window.tpDocs.boxes(target);
+      if (!anchor) return false;
       anchor.scrollIntoView({ block: 'center', behavior: 'smooth' });
       scheduleRedraw();
-    } else {
-      document.dispatchEvent(new CustomEvent('tp:toast', {
-        detail: { message: 'That passage is on a page that isn\'t loaded — scroll near it and it will highlight.' },
-      }));
+      return true;
+    };
+    // Poll for up to ~400ms after a jump while Docs renders the pages there (measured: ~80ms)
+    const waitForRender = async () => {
+      for (let i = 0; i < 5; i++) {
+        await sleep(80);
+        if (run !== focusRun) return true; // cancelled — stop quietly
+        if (tryFocus()) return true;
+      }
+      return false;
+    };
+
+    if (tryFocus()) return;
+
+    const knownY = Number(card?.dataset.docY);
+    if (Number.isFinite(knownY) && knownY > 0) {
+      scroller.scrollTop = Math.max(0, knownY - scroller.clientHeight / 2);
+      if (await waitForRender()) return;
     }
+
+    const startTop = scroller.scrollTop;
+    // Docs keeps ~2 pages (~2,100px at 100% zoom) rendered around the view, so jumping two
+    // screens at a time can't skip over a passage and finds one at the end of a 4-page essay in ~1.3s
+    const step = Math.max(200, scroller.clientHeight * 2);
+    for (let y = 0; y < scroller.scrollHeight; y += step) {
+      if (run !== focusRun) return;
+      scroller.scrollTop = y;
+      if (await waitForRender()) return;
+    }
+
+    if (run !== focusRun) return;
+    scroller.scrollTop = startTop;
+    document.dispatchEvent(new CustomEvent('tp:toast', {
+      detail: { message: 'Couldn\'t find that passage — it may have been edited or deleted.' },
+    }));
   }
 
   // --- Accept edit: copy suggestion to clipboard ---

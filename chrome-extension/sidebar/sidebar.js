@@ -123,7 +123,7 @@ function setupSidebar() {
     passageEl.textContent = passage;
     passageEl.title = 'Show in document';
     passageEl.addEventListener('click', () => {
-      document.dispatchEvent(new CustomEvent('tp:focus-probe', { detail: { passage } }));
+      document.dispatchEvent(new CustomEvent('tp:focus-probe', { detail: { passage, card } }));
     });
 
     // Probe question
